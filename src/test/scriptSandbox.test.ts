@@ -1,14 +1,15 @@
 import { expect } from 'chai';
+import * as http from 'http';
 import { ScriptSandbox } from '../engine/scriptSandbox';
 
 describe('ScriptSandbox', () => {
-  it('should run pre-request script and mutate environment variables', () => {
+  it('should run pre-request script and mutate environment variables', async () => {
     const script = `
       pm.environment.set('computed_token', 'token_' + (100 + 23));
       console.log('Token computed in sandbox');
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -21,7 +22,7 @@ describe('ScriptSandbox', () => {
     expect(result.logs[0].message).to.include('Token computed in sandbox');
   });
 
-  it('should have jsrsasign bundled and accessible in script', () => {
+  it('should have jsrsasign bundled and accessible in script', async () => {
     const script = `
       // Verify jsrsasign presence and functionality
       var hex = '616263'; // hex of 'abc'
@@ -35,7 +36,7 @@ describe('ScriptSandbox', () => {
       pm.environment.set('hasKEYUTIL', hasKEYUTIL);
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -49,13 +50,13 @@ describe('ScriptSandbox', () => {
     expect(result.mutatedEnvironment['hasKEYUTIL']).to.equal(true);
   });
 
-  it('should have CryptoJS available and hash values', () => {
+  it('should have CryptoJS available and hash values', async () => {
     const script = `
       var hash = CryptoJS.SHA256("message").toString();
       pm.environment.set('sha256_hash', hash);
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -69,7 +70,7 @@ describe('ScriptSandbox', () => {
     );
   });
 
-  it('should run post-request test assertions using pm.test and pm.expect', () => {
+  it('should run post-request test assertions using pm.test and pm.expect', async () => {
     const script = `
       pm.test("Status code is 200", function () {
         pm.expect(pm.response.code).to.equal(200);
@@ -85,7 +86,7 @@ describe('ScriptSandbox', () => {
       });
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'test',
       environmentVars: {},
@@ -107,14 +108,14 @@ describe('ScriptSandbox', () => {
     expect(result.testResults[2].error).to.include('expected 200 to equal 404');
   });
 
-  it('should support pm.collectionVariables get and set', () => {
+  it('should support pm.collectionVariables get and set', async () => {
     const script = `
       var existing = pm.collectionVariables.get('api_base');
       pm.collectionVariables.set('api_base', existing + '/v2');
       pm.collectionVariables.set('new_coll_var', 'coll_value_123');
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -126,7 +127,7 @@ describe('ScriptSandbox', () => {
     expect(result.mutatedCollectionVars['new_coll_var']).to.equal('coll_value_123');
   });
 
-  it('should include lodash, moment and Math in evaluation of prerequest script', () => {
+  it('should include lodash, moment and Math in evaluation of prerequest script', async () => {
     const script = `
       // Test lodash via _ and lodash
       var arr = [1, 2, 3, 4, 5];
@@ -158,7 +159,7 @@ describe('ScriptSandbox', () => {
       pm.environment.set('require_moment_ok', typeof reqMoment === 'function');
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -178,13 +179,13 @@ describe('ScriptSandbox', () => {
     expect(result.mutatedEnvironment['require_moment_ok']).to.equal(true);
   });
 
-  it('should prevent access to sensitive Node process globals in sandbox', () => {
+  it('should prevent access to sensitive Node process globals in sandbox', async () => {
     const script = `
       var procType = typeof process;
       pm.environment.set('process_type', procType);
     `;
 
-    const result = ScriptSandbox.runScript({
+    const result = await ScriptSandbox.runScript({
       scriptContent: script,
       stage: 'prerequest',
       environmentVars: {},
@@ -193,6 +194,74 @@ describe('ScriptSandbox', () => {
     });
 
     expect(result.mutatedEnvironment['process_type']).to.equal('undefined');
+  });
+
+  const base = { stage: 'prerequest' as const, environmentVars: {}, collectionVars: {}, localVars: {} };
+
+  it('supports await and top-level await with timers', async () => {
+    const r = await ScriptSandbox.runScript({ ...base, scriptContent: `
+      await new Promise(res => setTimeout(res, 30));
+      pm.environment.set('a', 'done');
+    ` });
+    expect(r.error).to.equal(undefined);
+    expect(r.mutatedEnvironment['a']).to.equal('done');
+  });
+
+  it('exposes uuid and node:crypto', async () => {
+    const r = await ScriptSandbox.runScript({ ...base, scriptContent: `
+      const { v4, validate } = require('uuid');
+      const c = require('node:crypto');
+      pm.environment.set('ok', String(validate(v4()) && validate(uuid.v4()) && validate(crypto.randomUUID())));
+      pm.environment.set('h', c.createHash('sha256').update('abc').digest('hex').slice(0, 8));
+    ` });
+    expect(r.error).to.equal(undefined);
+    expect(r.mutatedEnvironment['ok']).to.equal('true');
+    expect(r.mutatedEnvironment['h']).to.equal('ba7816bf');
+  });
+
+  it('logs async rejections as errors', async () => {
+    const r = await ScriptSandbox.runScript({ ...base, scriptContent: `await Promise.reject(new Error('boom'));` });
+    expect(r.error).to.equal('boom');
+  });
+
+  it('times out hung scripts', async () => {
+    const r = await ScriptSandbox.runScript({ ...base, totalTimeoutMs: 100, scriptContent: `await new Promise(() => {});` });
+    expect(r.error).to.include('timed out');
+  });
+
+  describe('pm.sendRequest', () => {
+    let server: http.Server;
+    let port: number;
+    before(done => {
+      server = http.createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ method: req.method, x: req.headers['x-test'] || null }));
+      }).listen(0, '127.0.0.1', () => { port = (server.address() as any).port; done(); });
+    });
+    after(done => { server.close(done); });
+
+    it('works with promise form', async () => {
+      const r = await ScriptSandbox.runScript({ ...base, scriptContent: `
+        const res = await pm.sendRequest({ url: 'http://127.0.0.1:${'$'}{port}/', method: 'POST', header: { 'X-Test': 'hi' } });
+        pm.environment.set('x', res.json().x + ':' + res.code);
+      `.replace('${port}', String(port)) });
+      expect(r.error).to.equal(undefined);
+      expect(r.mutatedEnvironment['x']).to.equal('hi:200');
+    });
+
+    it('works with callback form', async () => {
+      const r = await ScriptSandbox.runScript({ ...base, scriptContent: `
+        pm.sendRequest('http://127.0.0.1:${port}/', (err, res) => pm.environment.set('m', err ? 'err' : res.json().method));
+      `.replace('${port}', String(port)) });
+      expect(r.mutatedEnvironment['m']).to.equal('GET');
+    });
+
+    it('passes network errors to callback', async () => {
+      const r = await ScriptSandbox.runScript({ ...base, scriptContent: `
+        pm.sendRequest('http://127.0.0.1:1/', (err) => pm.environment.set('e', err ? 'err' : 'none'));
+      ` });
+      expect(r.mutatedEnvironment['e']).to.equal('err');
+    });
   });
 });
 

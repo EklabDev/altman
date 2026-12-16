@@ -389,12 +389,13 @@ export class AltmanPanel {
     if (collPreScript) {
       const scriptCode = Array.isArray(collPreScript.exec) ? collPreScript.exec.join('\n') : (collPreScript.exec || '');
       if (scriptCode.trim()) {
-        const collPreResult = ScriptSandbox.runScript({
+        const collPreResult = await ScriptSandbox.runScript({
           scriptContent: scriptCode,
           stage: 'prerequest',
           environmentVars: envVars,
           collectionVars: collVars,
           localVars: localVars,
+          httpSettings: settings,
           request: {
             url: request.url,
             method: request.method,
@@ -413,12 +414,13 @@ export class AltmanPanel {
     }
 
     if (request.preRequestScript && request.preRequestScript.trim()) {
-      const preResult = ScriptSandbox.runScript({
+      const preResult = await ScriptSandbox.runScript({
         scriptContent: request.preRequestScript,
         stage: 'prerequest',
         environmentVars: envVars,
         collectionVars: collVars,
         localVars: localVars,
+        httpSettings: settings,
         request: {
           url: request.url,
           method: request.method,
@@ -531,12 +533,13 @@ export class AltmanPanel {
     if (collTestScript) {
       const scriptCode = Array.isArray(collTestScript.exec) ? collTestScript.exec.join('\n') : (collTestScript.exec || '');
       if (scriptCode.trim()) {
-        const collTestExec = ScriptSandbox.runScript({
+        const collTestExec = await ScriptSandbox.runScript({
           scriptContent: scriptCode,
           stage: 'test',
           environmentVars: envVars,
           collectionVars: collVars,
           localVars: localVars,
+          httpSettings: settings,
           request: {
             url: finalUrl,
             method: request.method,
@@ -563,12 +566,13 @@ export class AltmanPanel {
     }
 
     if (request.testScript && request.testScript.trim()) {
-      const testExec = ScriptSandbox.runScript({
+      const testExec = await ScriptSandbox.runScript({
         scriptContent: request.testScript,
         stage: 'test',
         environmentVars: envVars,
         collectionVars: collVars,
         localVars: localVars,
+        httpSettings: settings,
         request: {
           url: finalUrl,
           method: request.method,
