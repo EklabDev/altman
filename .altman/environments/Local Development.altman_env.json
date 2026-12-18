@@ -9,19 +9,25 @@
     },
     {
       "key": "auth_token",
-      "value": "altman_offline_jwt_vcSOXp7hrAB9esAw/FG7eQ==",
+      "value": "initial_dev_token",
       "enabled": true,
-      "type": "secret"
+      "type": "default"
     },
     {
       "key": "client_signature",
-      "value": "vcSOXp7hrAB9esAw/FG7eQ==",
+      "value": "pending_generation",
       "enabled": true,
       "type": "default"
     },
     {
       "key": "request_id",
-      "value": "req_1793219863",
+      "value": "req_000",
+      "enabled": true,
+      "type": "default"
+    },
+    {
+      "key": "haha",
+      "value": "hehe",
       "enabled": true,
       "type": "default"
     }

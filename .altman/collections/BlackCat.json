@@ -152,5 +152,14 @@
         }
       ]
     }
-  ]
+  ],
+  "variable": [
+    {
+      "key": "haha",
+      "value": "hehe",
+      "type": "string",
+      "disabled": false
+    }
+  ],
+  "event": []
 }

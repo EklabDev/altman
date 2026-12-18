@@ -384,11 +384,17 @@ export class AltmanPanel {
       AltmanPanel.logOutput(level, message);
     };
 
+    const reqLabel = request.requestName || request.url || 'Untitled Request';
+    const collLabel = coll?.info?.name || request.collectionName || 'Collection';
+
     // 3. Run Pre-request scripts (Collection-level runs first, then Request-level)
     const collPreScript = coll?.event?.find(e => e.listen === 'prerequest')?.script;
     if (collPreScript) {
       const scriptCode = Array.isArray(collPreScript.exec) ? collPreScript.exec.join('\n') : (collPreScript.exec || '');
       if (scriptCode.trim()) {
+        const scriptName = `Collection "${collLabel}" Pre-request Script`;
+        const scriptStart = Date.now();
+        addLog('info', `▶ [SCRIPT:START] ${scriptName}`);
         const collPreResult = await ScriptSandbox.runScript({
           scriptContent: scriptCode,
           stage: 'prerequest',
@@ -404,8 +410,15 @@ export class AltmanPanel {
           }
         });
         for (const l of collPreResult.logs) {
-          logs.push(l);
+          logs.push({ ...l, message: `[Collection-Pre] ${l.message}` });
           AltmanPanel.logOutput(l.level, `[SCRIPT:Collection-Pre] ${l.message}`);
+        }
+        const elapsed = Date.now() - scriptStart;
+        if (collPreResult.error) {
+          addLog('error', `✖ [SCRIPT:ERROR] ${scriptName} failed after ${elapsed}ms: ${collPreResult.error}`);
+          addLog('error', `■ [SCRIPT:END] ${scriptName} (FAILED in ${elapsed}ms)`);
+        } else {
+          addLog('info', `■ [SCRIPT:END] ${scriptName} (OK in ${elapsed}ms)`);
         }
         envVars = collPreResult.mutatedEnvironment;
         collVars = collPreResult.mutatedCollectionVars;
@@ -414,6 +427,9 @@ export class AltmanPanel {
     }
 
     if (request.preRequestScript && request.preRequestScript.trim()) {
+      const scriptName = `Request "${reqLabel}" Pre-request Script`;
+      const scriptStart = Date.now();
+      addLog('info', `▶ [SCRIPT:START] ${scriptName}`);
       const preResult = await ScriptSandbox.runScript({
         scriptContent: request.preRequestScript,
         stage: 'prerequest',
@@ -429,8 +445,15 @@ export class AltmanPanel {
         }
       });
       for (const l of preResult.logs) {
-        logs.push(l);
+        logs.push({ ...l, message: `[Pre-Request] ${l.message}` });
         AltmanPanel.logOutput(l.level, `[SCRIPT:Pre-Request] ${l.message}`);
+      }
+      const elapsed = Date.now() - scriptStart;
+      if (preResult.error) {
+        addLog('error', `✖ [SCRIPT:ERROR] ${scriptName} failed after ${elapsed}ms: ${preResult.error}`);
+        addLog('error', `■ [SCRIPT:END] ${scriptName} (FAILED in ${elapsed}ms)`);
+      } else {
+        addLog('info', `■ [SCRIPT:END] ${scriptName} (OK in ${elapsed}ms)`);
       }
       envVars = preResult.mutatedEnvironment;
       collVars = preResult.mutatedCollectionVars;
@@ -533,6 +556,9 @@ export class AltmanPanel {
     if (collTestScript) {
       const scriptCode = Array.isArray(collTestScript.exec) ? collTestScript.exec.join('\n') : (collTestScript.exec || '');
       if (scriptCode.trim()) {
+        const scriptName = `Collection "${collLabel}" Post-request (Test) Script`;
+        const scriptStart = Date.now();
+        addLog('info', `▶ [SCRIPT:START] ${scriptName}`);
         const collTestExec = await ScriptSandbox.runScript({
           scriptContent: scriptCode,
           stage: 'test',
@@ -555,8 +581,18 @@ export class AltmanPanel {
           }
         });
         for (const l of collTestExec.logs) {
-          logs.push(l);
+          logs.push({ ...l, message: `[Collection-Test] ${l.message}` });
           AltmanPanel.logOutput(l.level, `[SCRIPT:Collection-Test] ${l.message}`);
+        }
+        const elapsed = Date.now() - scriptStart;
+        const passedCount = collTestExec.testResults.filter(t => t.passed).length;
+        const totalCount = collTestExec.testResults.length;
+        const testSummary = totalCount > 0 ? `, ${passedCount}/${totalCount} tests passed` : '';
+        if (collTestExec.error) {
+          addLog('error', `✖ [SCRIPT:ERROR] ${scriptName} failed after ${elapsed}ms: ${collTestExec.error}`);
+          addLog('error', `■ [SCRIPT:END] ${scriptName} (FAILED in ${elapsed}ms${testSummary})`);
+        } else {
+          addLog('info', `■ [SCRIPT:END] ${scriptName} (OK in ${elapsed}ms${testSummary})`);
         }
         testResults.push(...collTestExec.testResults);
         envVars = collTestExec.mutatedEnvironment;
@@ -566,6 +602,9 @@ export class AltmanPanel {
     }
 
     if (request.testScript && request.testScript.trim()) {
+      const scriptName = `Request "${reqLabel}" Post-request (Test) Script`;
+      const scriptStart = Date.now();
+      addLog('info', `▶ [SCRIPT:START] ${scriptName}`);
       const testExec = await ScriptSandbox.runScript({
         scriptContent: request.testScript,
         stage: 'test',
@@ -588,8 +627,18 @@ export class AltmanPanel {
         }
       });
       for (const l of testExec.logs) {
-        logs.push(l);
+        logs.push({ ...l, message: `[Post-Request] ${l.message}` });
         AltmanPanel.logOutput(l.level, `[SCRIPT:Test] ${l.message}`);
+      }
+      const elapsed = Date.now() - scriptStart;
+      const passedCount = testExec.testResults.filter(t => t.passed).length;
+      const totalCount = testExec.testResults.length;
+      const testSummary = totalCount > 0 ? `, ${passedCount}/${totalCount} tests passed` : '';
+      if (testExec.error) {
+        addLog('error', `✖ [SCRIPT:ERROR] ${scriptName} failed after ${elapsed}ms: ${testExec.error}`);
+        addLog('error', `■ [SCRIPT:END] ${scriptName} (FAILED in ${elapsed}ms${testSummary})`);
+      } else {
+        addLog('info', `■ [SCRIPT:END] ${scriptName} (OK in ${elapsed}ms${testSummary})`);
       }
       testResults.push(...testExec.testResults);
       envVars = testExec.mutatedEnvironment;
@@ -768,6 +817,8 @@ export class AltmanPanel {
         </div>
       </aside>
 
+      <div id="sidebarResizer" class="resizer resizer-vertical" title="Drag to resize sidebar (double-click to reset)"></div>
+
       <!-- Center / Right Workbench -->
       <main class="workbench">
         <!-- Postman Workbench View Container -->
@@ -800,8 +851,10 @@ export class AltmanPanel {
           <button id="btnSave" class="btn btn-secondary">Save</button>
         </div>
 
-        <!-- Request Config Tabs -->
-        <div class="request-tabs">
+        <!-- Request Config Pane (Resizable Top Half) -->
+        <div id="requestPane" class="request-pane">
+          <!-- Request Config Tabs -->
+          <div class="request-tabs">
           <button class="req-tab active" data-panel="paramsPanel">Params</button>
           <button class="req-tab" data-panel="authPanel">Authorization</button>
           <button class="req-tab" data-panel="headersPanel">Headers <span id="headerCountBadge" class="badge">0</span></button>
@@ -906,6 +959,9 @@ export class AltmanPanel {
             <textarea id="testScriptEditor" class="code-editor" style="display:none;"></textarea>
           </div>
         </div>
+        </div><!-- End of requestPane -->
+
+        <div id="workbenchSplitResizer" class="resizer resizer-horizontal" title="Drag to resize Request / Response panes (double-click to reset)"></div>
 
         <!-- Response Inspector Panel -->
         <div class="response-panel">
@@ -972,9 +1028,9 @@ export class AltmanPanel {
             </div>
           </div>
           <!-- Side-by-Side Split View -->
-          <div class="openapi-split-view">
+          <div id="openApiSplitView" class="openapi-split-view">
             <!-- Left Pane: YAML Source -->
-            <div class="openapi-pane openapi-yaml-pane">
+            <div id="openApiYamlPane" class="openapi-pane openapi-yaml-pane">
               <div class="pane-header">
                 <span class="pane-title">📄 OpenAPI YAML Source</span>
                 <span class="pane-badge">v3.0.3 Spec</span>
@@ -984,8 +1040,10 @@ export class AltmanPanel {
               </div>
             </div>
 
+            <div id="openApiSplitResizer" class="resizer resizer-vertical" title="Drag to resize YAML / Swagger UI panes (double-click to reset)"></div>
+
             <!-- Right Pane: Interactive Swagger UI -->
-            <div class="openapi-pane openapi-swagger-pane">
+            <div id="openApiSwaggerPane" class="openapi-pane openapi-swagger-pane">
               <div class="pane-header">
                 <span class="pane-title">⚡ Interactive Swagger UI</span>
               </div>
@@ -1173,15 +1231,19 @@ export class AltmanPanel {
       </div>
     </div>
 
+    <!-- Variable Template Hover Popover -->
+    <div id="varHoverPopover" class="var-hover-popover hidden" role="tooltip"></div>
+
   </div>
 
   <script nonce="${nonce}">
     window.monacoBaseUri = "${monacoBaseUri}";
     window.monacoNonce = "${nonce}";
   </script>
-  <script nonce="${nonce}" src="${monacoLoaderUri}"></script>
+  <!-- Load Swagger UI UMD bundles BEFORE Monaco's AMD loader so window.SwaggerUIBundle attaches globally -->
   <script nonce="${nonce}" src="${swaggerJsUri}"></script>
   <script nonce="${nonce}" src="${swaggerPresetUri}"></script>
+  <script nonce="${nonce}" src="${monacoLoaderUri}"></script>
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
 </html>`;

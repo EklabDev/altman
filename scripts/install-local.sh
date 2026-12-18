@@ -14,12 +14,12 @@ npm run build
 
 # 2. Package into .vsix
 echo "[2/3] Packaging into .vsix..."
-npx @vscode/vsce package --no-dependencies --allow-missing-repository -o altman-0.1.0.vsix
+npx @vscode/vsce package --no-dependencies --allow-missing-repository -o altman-0.1.3.vsix
 
 # 3. Check for VS Code CLI and install
 echo "[3/3] Installing into local VS Code..."
 if command -v code >/dev/null 2>&1; then
-  code --install-extension altman-0.1.0.vsix --force
+  code --install-extension altman-0.1.3.vsix --force
   echo ""
   echo "✅ Successfully installed Altman into VS Code!"
   echo ""
@@ -31,5 +31,5 @@ if command -v code >/dev/null 2>&1; then
 else
   echo "⚠️ 'code' CLI not found in PATH."
   echo "You can manually install the generated VSIX file in VS Code:"
-  echo "Extensions View (Cmd+Shift+X) -> '...' menu -> 'Install from VSIX...' -> select $DIR/altman-0.1.0.vsix"
+  echo "Extensions View (Cmd+Shift+X) -> '...' menu -> 'Install from VSIX...' -> select $DIR/altman-0.1.3.vsix"
 fi

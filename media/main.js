@@ -201,7 +201,9 @@
                 globals: { get(key: string): any; set(key: string, val: any): void; unset(key: string): void; clear(): void; };
                 request: { url: any; method: string; headers: any; body: any; };
                 response: { code: number; status: string; headers: any; responseTime: number; json(): any; text(): string; };
-                test(name: string, fn: () => void): void;
+                sendRequest(req: any, cb?: (err: any, res: any) => void): Promise<any>;
+                require(name: string): any;
+                test(name: string, fn: () => void | Promise<void>): void;
                 expect(actual: any): any;
               };
               declare const _: any;
@@ -209,10 +211,60 @@
               declare const moment: any;
               declare const jsrsasign: any;
               declare const CryptoJS: any;
+              declare const uuid: any;
+              declare const crypto: any;
+              declare const axios: any;
             `, 'ts:filename/altman-sandbox.d.ts');
           }
         } catch (err) {
           console.warn('Could not register TypeScript sandbox typings in Monaco:', err);
+        }
+
+        // Register Monaco Hover Provider for {{var}} and pm.*.get('var')
+        try {
+          if (monaco.languages && typeof monaco.languages.registerHoverProvider === 'function') {
+            monaco.languages.registerHoverProvider('javascript', {
+              provideHover: function (model, position) {
+                const line = model.getLineContent(position.lineNumber);
+                const col = position.column - 1;
+                const patterns = [
+                  /\{\{\s*([a-zA-Z0-9_$-]+)\s*\}\}/g,
+                  /pm\.(?:environment|collectionVariables|variables)\.get\(\s*['"]([a-zA-Z0-9_$-]+)['"]\s*\)/g
+                ];
+                for (const re of patterns) {
+                  let m;
+                  while ((m = re.exec(line)) !== null) {
+                    const start = m.index;
+                    const end = start + m[0].length;
+                    if (col >= start && col <= end) {
+                      const info = inspectTemplateVariable(m[1]);
+                      const mdLines = [];
+                      if (info.resolved) {
+                        mdLines.push(`**\`{{${info.name}}}\`** — Active: **${info.winnerScope}**`);
+                        mdLines.push(`\`${String(info.effectiveValue).replace(/`/g, '\\`')}\``);
+                      } else {
+                        mdLines.push(`**\`{{${info.name}}}\`** — *Unresolved*`);
+                      }
+                      mdLines.push('---');
+                      for (const sc of info.scopes) {
+                        const tag = sc.isWinner ? ' ✓ ACTIVE' : (sc.isOverridden ? ' (overridden)' : (sc.present && !sc.enabled ? ' (disabled)' : ''));
+                        const valStr = sc.present ? `\`${String(sc.value).replace(/`/g, '\\`')}\`` : '*Not set*';
+                        mdLines.push(`- **${sc.label}**${sc.subLabel ? ` (${sc.subLabel})` : ''}${tag}: ${valStr}`);
+                      }
+                      mdLines.push('_Precedence: Request / Local > Environment > Collection_');
+                      return {
+                        range: new monaco.Range(position.lineNumber, start + 1, position.lineNumber, end + 1),
+                        contents: [{ value: mdLines.join('\n\n') }]
+                      };
+                    }
+                  }
+                }
+                return null;
+              }
+            });
+          }
+        } catch (err) {
+          console.warn('Could not register Monaco variable hover provider:', err);
         }
       });
     } catch (e) {
@@ -308,6 +360,8 @@
       currentRequest = defaultTab.request;
     }
     setupEventListeners();
+    initSplitResizers();
+    initTemplateVariableHover();
     renderTabsBar();
     loadActiveTabIntoWorkbench();
     initMonacoEditors();
@@ -2208,6 +2262,609 @@
     const sizes = ['B', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  }
+
+  // VS Code-style Split Panel Resizing (Sidebar & Request/Response Panes)
+  function layoutAllMonacoEditors() {
+    try {
+      if (preScriptMonaco) preScriptMonaco.layout();
+      if (testScriptMonaco) testScriptMonaco.layout();
+      if (collPreScriptMonaco) collPreScriptMonaco.layout();
+      if (collTestScriptMonaco) collTestScriptMonaco.layout();
+    } catch (_) {
+      // Ignore layout errors if editor container is hidden
+    }
+  }
+
+  function initSplitResizers() {
+    const sidebar = document.querySelector('.sidebar');
+    const sidebarResizer = document.getElementById('sidebarResizer');
+    const workspaceLayout = document.querySelector('.workspace-layout');
+    const requestPane = document.getElementById('requestPane');
+    const splitResizer = document.getElementById('workbenchSplitResizer');
+    const workbenchView = document.getElementById('postmanWorkbenchView');
+    const openApiSplitView = document.getElementById('openApiSplitView');
+    const openApiYamlPane = document.getElementById('openApiYamlPane');
+    const openApiSplitResizer = document.getElementById('openApiSplitResizer');
+
+    // Restore persisted layout dimensions if available
+    try {
+      const saved = vscode.getState() || {};
+      if (sidebar && typeof saved.sidebarWidth === 'number' && saved.sidebarWidth >= 160) {
+        sidebar.style.width = `${saved.sidebarWidth}px`;
+      }
+      if (requestPane && typeof saved.requestPaneHeight === 'number' && saved.requestPaneHeight >= 110) {
+        requestPane.style.flex = `0 0 ${saved.requestPaneHeight}px`;
+      }
+      if (openApiYamlPane && typeof saved.openApiYamlWidth === 'number' && saved.openApiYamlWidth >= 180) {
+        openApiYamlPane.style.flex = `0 0 ${saved.openApiYamlWidth}px`;
+      }
+    } catch (_) {}
+
+    const saveLayoutState = (patch) => {
+      try {
+        const prev = vscode.getState() || {};
+        vscode.setState({ ...prev, ...patch });
+      } catch (_) {}
+    };
+
+    // 1. Sidebar horizontal drag resizer
+    if (sidebar && sidebarResizer && workspaceLayout) {
+      let dragging = false;
+      let startX = 0;
+      let startWidth = 0;
+
+      sidebarResizer.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        startX = e.clientX;
+        startWidth = sidebar.getBoundingClientRect().width;
+        sidebarResizer.classList.add('resizing');
+        document.body.classList.add('is-resizing-col');
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const maxWidth = Math.max(240, Math.floor(workspaceLayout.getBoundingClientRect().width * 0.65));
+        const nextWidth = Math.min(maxWidth, Math.max(160, startWidth + (e.clientX - startX)));
+        sidebar.style.width = `${Math.round(nextWidth)}px`;
+        layoutAllMonacoEditors();
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        sidebarResizer.classList.remove('resizing');
+        document.body.classList.remove('is-resizing-col');
+        saveLayoutState({ sidebarWidth: Math.round(sidebar.getBoundingClientRect().width) });
+        layoutAllMonacoEditors();
+      });
+
+      sidebarResizer.addEventListener('dblclick', () => {
+        sidebar.style.width = '280px';
+        saveLayoutState({ sidebarWidth: 280 });
+        layoutAllMonacoEditors();
+      });
+    }
+
+    // 2. Request / Response vertical drag resizer
+    if (requestPane && splitResizer && workbenchView) {
+      let dragging = false;
+      let startY = 0;
+      let startHeight = 0;
+
+      const clampRequestHeight = (targetHeight) => {
+        const viewRect = workbenchView.getBoundingClientRect();
+        const reqRect = requestPane.getBoundingClientRect();
+        const available = viewRect.bottom - reqRect.top - 10; // space for request + resizer + response
+        const maxH = Math.max(110, available - 120);
+        return Math.min(maxH, Math.max(110, targetHeight));
+      };
+
+      splitResizer.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        startY = e.clientY;
+        startHeight = requestPane.getBoundingClientRect().height;
+        splitResizer.classList.add('resizing');
+        document.body.classList.add('is-resizing-row');
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const nextH = clampRequestHeight(startHeight + (e.clientY - startY));
+        requestPane.style.flex = `0 0 ${Math.round(nextH)}px`;
+        layoutAllMonacoEditors();
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        splitResizer.classList.remove('resizing');
+        document.body.classList.remove('is-resizing-row');
+        saveLayoutState({ requestPaneHeight: Math.round(requestPane.getBoundingClientRect().height) });
+        layoutAllMonacoEditors();
+      });
+
+      splitResizer.addEventListener('dblclick', () => {
+        requestPane.style.flex = '0 0 46%';
+        saveLayoutState({ requestPaneHeight: null });
+        layoutAllMonacoEditors();
+      });
+
+      window.addEventListener('resize', () => {
+        if (requestPane.style.flex && requestPane.style.flex.includes('px')) {
+          const cur = requestPane.getBoundingClientRect().height;
+          const clamped = clampRequestHeight(cur);
+          if (Math.abs(clamped - cur) > 2) {
+            requestPane.style.flex = `0 0 ${Math.round(clamped)}px`;
+          }
+        }
+        layoutAllMonacoEditors();
+      });
+    }
+
+    // 3. OpenAPI YAML / Swagger UI horizontal drag resizer
+    if (openApiSplitView && openApiYamlPane && openApiSplitResizer) {
+      let dragging = false;
+      let startX = 0;
+      let startWidth = 0;
+
+      const clampYamlWidth = (targetWidth) => {
+        const total = openApiSplitView.getBoundingClientRect().width;
+        const maxW = Math.max(180, total - 210);
+        return Math.min(maxW, Math.max(180, targetWidth));
+      };
+
+      openApiSplitResizer.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        dragging = true;
+        startX = e.clientX;
+        startWidth = openApiYamlPane.getBoundingClientRect().width;
+        openApiSplitResizer.classList.add('resizing');
+        document.body.classList.add('is-resizing-col');
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const nextW = clampYamlWidth(startWidth + (e.clientX - startX));
+        openApiYamlPane.style.flex = `0 0 ${Math.round(nextW)}px`;
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (!dragging) return;
+        dragging = false;
+        openApiSplitResizer.classList.remove('resizing');
+        document.body.classList.remove('is-resizing-col');
+        saveLayoutState({ openApiYamlWidth: Math.round(openApiYamlPane.getBoundingClientRect().width) });
+      });
+
+      openApiSplitResizer.addEventListener('dblclick', () => {
+        openApiYamlPane.style.flex = '0 0 45%';
+        saveLayoutState({ openApiYamlWidth: null });
+      });
+
+      window.addEventListener('resize', () => {
+        if (openApiYamlPane.style.flex && openApiYamlPane.style.flex.includes('px') && openApiSplitView.getBoundingClientRect().width > 0) {
+          const cur = openApiYamlPane.getBoundingClientRect().width;
+          const clamped = clampYamlWidth(cur);
+          if (Math.abs(clamped - cur) > 2) {
+            openApiYamlPane.style.flex = `0 0 ${Math.round(clamped)}px`;
+          }
+        }
+      });
+    }
+  }
+
+  // Just-in-Time Template Variable ({{xxx}}) Inspector & Hover Popover
+  function getDynamicVariablePreview(name) {
+    switch (name) {
+      case '$guid':
+      case '$randomUUID':
+        return '(dynamic UUID generated on send)';
+      case '$timestamp':
+        return `${Math.floor(Date.now() / 1000)} (dynamic Unix timestamp)`;
+      case '$isoTimestamp':
+        return `${new Date().toISOString()} (dynamic ISO timestamp)`;
+      case '$randomInt':
+        return '(dynamic integer 1–1000 on send)';
+      case '$randomEmail':
+        return '(dynamic email generated on send)';
+      case '$randomAlphaNumeric':
+        return '(dynamic alphanumeric string on send)';
+      default:
+        return undefined;
+    }
+  }
+
+  function findScriptLocalVarHint(varName) {
+    const scripts = [];
+    const reqPre = preScriptMonaco ? preScriptMonaco.getValue() : (currentRequest.preRequestScript || '');
+    if (reqPre) scripts.push({ source: 'Request pre-request script', code: reqPre });
+
+    const coll = currentRequest.collectionName
+      ? collections.find(c => c.info && c.info.name === currentRequest.collectionName)
+      : null;
+    const collPre = coll?.event?.find(e => e.listen === 'prerequest')?.script;
+    if (collPre) {
+      const code = Array.isArray(collPre.exec) ? collPre.exec.join('\n') : (collPre.exec || '');
+      if (code) scripts.push({ source: 'Collection pre-request script', code });
+    }
+
+    const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`pm\\.variables\\.set\\(\\s*['"]${escaped}['"]\\s*,\\s*([^)\\n]+)`, 'm');
+    for (const s of scripts) {
+      const m = s.code.match(re);
+      if (m) {
+        const rawExpr = m[1].trim();
+        const strMatch = rawExpr.match(/^(['"`])(.*)\1$/);
+        return {
+          present: true,
+          enabled: true,
+          value: strMatch ? strMatch[2] : `expr: ${rawExpr}`,
+          subLabel: s.source
+        };
+      }
+    }
+    return null;
+  }
+
+  function inspectTemplateVariable(varName) {
+    const scopes = [];
+    let winnerAssigned = false;
+
+    // 0. Dynamic Built-in (highest priority when starting with $)
+    if (varName.startsWith('$')) {
+      const dynPreview = getDynamicVariablePreview(varName);
+      if (dynPreview !== undefined) {
+        scopes.push({
+          id: 'dynamic',
+          label: 'Dynamic Built-in',
+          subLabel: 'Generated per request',
+          present: true,
+          enabled: true,
+          value: dynPreview,
+          isWinner: true,
+          isOverridden: false
+        });
+        winnerAssigned = true;
+      }
+    }
+
+    // 1. Request / Local Scope (Priority 1)
+    let reqVar = null;
+    if (Array.isArray(currentRequest.urlVariables)) {
+      const uv = currentRequest.urlVariables.find(v => v && v.key === varName);
+      if (uv) {
+        reqVar = { present: true, enabled: !uv.disabled, value: uv.value ?? '', subLabel: 'Request URL variable' };
+      }
+    }
+    if (!reqVar) {
+      reqVar = findScriptLocalVarHint(varName);
+    }
+    const reqActive = !!(reqVar && reqVar.present && reqVar.enabled);
+    const reqIsWinner = reqActive && !winnerAssigned;
+    if (reqIsWinner) winnerAssigned = true;
+    scopes.push({
+      id: 'local',
+      label: 'Request / Local',
+      subLabel: reqVar?.subLabel || 'pm.variables / request',
+      present: !!reqVar?.present,
+      enabled: reqActive,
+      value: reqVar?.value ?? '',
+      isWinner: reqIsWinner,
+      isOverridden: reqActive && !reqIsWinner
+    });
+
+    // 2. Environment Scope (Priority 2)
+    const activeEnv = activeEnvironmentName
+      ? environments.find(e => e.name === activeEnvironmentName)
+      : null;
+    const envMatch = activeEnv && Array.isArray(activeEnv.values)
+      ? activeEnv.values.find(v => v.key === varName)
+      : null;
+    const envActive = !!(envMatch && envMatch.enabled !== false);
+    const envIsWinner = envActive && !winnerAssigned;
+    if (envIsWinner) winnerAssigned = true;
+    scopes.push({
+      id: 'environment',
+      label: 'Environment',
+      subLabel: activeEnv ? activeEnv.name : 'No active environment',
+      present: !!envMatch,
+      enabled: envActive,
+      value: envMatch ? (envMatch.value ?? '') : '',
+      isSecret: envMatch?.type === 'secret',
+      isWinner: envIsWinner,
+      isOverridden: envActive && !envIsWinner
+    });
+
+    // 3. Collection Scope (Priority 3)
+    const activeColl = currentRequest.collectionName
+      ? collections.find(c => c.info && c.info.name === currentRequest.collectionName)
+      : null;
+    const collMatch = activeColl && Array.isArray(activeColl.variable)
+      ? activeColl.variable.find(v => v.key === varName)
+      : null;
+    const collActive = !!(collMatch && !collMatch.disabled);
+    const collIsWinner = collActive && !winnerAssigned;
+    if (collIsWinner) winnerAssigned = true;
+    scopes.push({
+      id: 'collection',
+      label: 'Collection',
+      subLabel: activeColl ? activeColl.info.name : 'No collection selected',
+      present: !!collMatch,
+      enabled: collActive,
+      value: collMatch ? (collMatch.value ?? '') : '',
+      isWinner: collIsWinner,
+      isOverridden: collActive && !collIsWinner
+    });
+
+    const winner = scopes.find(s => s.isWinner);
+    return {
+      name: varName,
+      resolved: !!winner,
+      winnerScope: winner ? winner.label : null,
+      effectiveValue: winner ? winner.value : null,
+      scopes
+    };
+  }
+
+  function initTemplateVariableHover() {
+    const popover = document.getElementById('varHoverPopover');
+    if (!popover) return;
+
+    const VAR_REGEX = /\{\{\s*([a-zA-Z0-9_$-]+)\s*\}\}/g;
+    const measureCanvas = document.createElement('canvas');
+    const measureCtx = measureCanvas.getContext('2d');
+
+    // Off-screen mirror for accurate multiline textarea hit-testing
+    const textareaMirror = document.createElement('div');
+    textareaMirror.style.cssText = 'position:fixed;top:-99999px;left:-99999px;visibility:hidden;pointer-events:none;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;';
+    document.body.appendChild(textareaMirror);
+    let mirrorCacheKey = '';
+    let mirrorSpans = [];
+
+    let hideTimer = null;
+    let currentHoverKey = '';
+    let pointerInsidePopover = false;
+
+    const isEligibleField = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.id === 'urlInput' || el.id === 'rawBodyTextarea') return true;
+      if (el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'password')) {
+        if (el.closest('#queryParamsBody, #headersBody, #authConfigFields, #urlEncodedBody')) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const hitTestInput = (el, clientX, clientY) => {
+      const val = el.value;
+      if (!val || !val.includes('{{')) return null;
+
+      const rect = el.getBoundingClientRect();
+      const cs = window.getComputedStyle(el);
+      const padLeft = parseFloat(cs.paddingLeft) || 0;
+      const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
+      const relX = clientX - rect.left - padLeft - borderLeft + el.scrollLeft;
+
+      if (measureCtx) {
+        measureCtx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      }
+
+      VAR_REGEX.lastIndex = 0;
+      let match;
+      while ((match = VAR_REGEX.exec(val)) !== null) {
+        const startIdx = match.index;
+        const endIdx = startIdx + match[0].length;
+        const startX = measureCtx ? measureCtx.measureText(val.slice(0, startIdx)).width : 0;
+        const endX = measureCtx ? measureCtx.measureText(val.slice(0, endIdx)).width : 0;
+        if (relX >= startX - 3 && relX <= endX + 3) {
+          return {
+            varName: match[1],
+            anchorLeft: rect.left + padLeft + borderLeft - el.scrollLeft + startX,
+            anchorTop: rect.top,
+            anchorBottom: rect.bottom
+          };
+        }
+      }
+      return null;
+    };
+
+    const hitTestTextarea = (el, clientX, clientY) => {
+      const val = el.value;
+      if (!val || !val.includes('{{')) return null;
+
+      const rect = el.getBoundingClientRect();
+      const cs = window.getComputedStyle(el);
+      const cacheKey = `${el.clientWidth}|${cs.fontSize}|${val}`;
+
+      if (cacheKey !== mirrorCacheKey) {
+        mirrorCacheKey = cacheKey;
+        textareaMirror.style.width = `${el.clientWidth}px`;
+        textareaMirror.style.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight} ${cs.fontFamily}`;
+        textareaMirror.style.padding = cs.padding;
+        textareaMirror.style.border = cs.border;
+        textareaMirror.style.letterSpacing = cs.letterSpacing;
+        textareaMirror.style.tabSize = cs.tabSize;
+
+        textareaMirror.innerHTML = '';
+        mirrorSpans = [];
+        VAR_REGEX.lastIndex = 0;
+        let lastIdx = 0;
+        let match;
+        while ((match = VAR_REGEX.exec(val)) !== null) {
+          if (match.index > lastIdx) {
+            textareaMirror.appendChild(document.createTextNode(val.slice(lastIdx, match.index)));
+          }
+          const span = document.createElement('span');
+          span.textContent = match[0];
+          span.dataset.varName = match[1];
+          textareaMirror.appendChild(span);
+          mirrorSpans.push(span);
+          lastIdx = match.index + match[0].length;
+        }
+        if (lastIdx < val.length) {
+          textareaMirror.appendChild(document.createTextNode(val.slice(lastIdx)));
+        }
+      }
+
+      const mirrorRect = textareaMirror.getBoundingClientRect();
+      const relX = clientX - rect.left + el.scrollLeft;
+      const relY = clientY - rect.top + el.scrollTop;
+
+      for (const span of mirrorSpans) {
+        const sr = span.getBoundingClientRect();
+        const sx = sr.left - mirrorRect.left;
+        const sy = sr.top - mirrorRect.top;
+        if (relX >= sx - 3 && relX <= sx + sr.width + 3 && relY >= sy - 2 && relY <= sy + sr.height + 2) {
+          return {
+            varName: span.dataset.varName,
+            anchorLeft: rect.left + sx - el.scrollLeft,
+            anchorTop: rect.top + sy - el.scrollTop,
+            anchorBottom: rect.top + sy + sr.height - el.scrollTop
+          };
+        }
+      }
+      return null;
+    };
+
+    const renderPopover = (info, anchorLeft, anchorTop, anchorBottom) => {
+      const statusClass = info.resolved ? 'resolved' : 'unresolved';
+      const statusText = info.resolved ? `Used: ${info.winnerScope}` : 'Unresolved';
+
+      const effectiveBlock = info.resolved
+        ? `<div class="var-popover-effective">
+             <div class="var-popover-effective-label">Effective Value (Sent with Request)</div>
+             <div>${escapeHtml(String(info.effectiveValue))}</div>
+           </div>`
+        : `<div class="var-popover-effective" style="color:#eb4d4b;">
+             Variable <b>{{${escapeHtml(info.name)}}}</b> is not defined (or disabled) in any active scope and will be sent literally.
+           </div>`;
+
+      const scopeRowsHtml = info.scopes.map(sc => {
+        const rowClass = sc.isWinner
+          ? 'active-winner'
+          : (sc.isOverridden ? 'overridden' : (!sc.present || !sc.enabled ? 'missing' : ''));
+        const pills = [];
+        if (sc.isWinner) pills.push('<span class="var-scope-pill winner">✓ Active</span>');
+        else if (sc.isOverridden) pills.push('<span class="var-scope-pill overridden">Overridden</span>');
+        if (sc.isSecret) pills.push('<span class="var-scope-pill secret">Secret</span>');
+
+        let valHtml;
+        if (!sc.present) {
+          valHtml = '<span style="color:var(--text-muted); font-style:italic;">Not set</span>';
+        } else if (!sc.enabled) {
+          valHtml = `<span style="color:var(--text-muted); text-decoration:line-through;">${escapeHtml(String(sc.value))}</span> <span style="color:var(--text-muted);">(disabled)</span>`;
+        } else {
+          valHtml = escapeHtml(String(sc.value));
+        }
+
+        return `<div class="var-scope-row ${rowClass}">
+          <div class="var-scope-left">
+            <div class="var-scope-title">${escapeHtml(sc.label)} ${pills.join(' ')}</div>
+            <div class="var-scope-sub" title="${escapeHtml(sc.subLabel || '')}">${escapeHtml(sc.subLabel || '')}</div>
+          </div>
+          <div class="var-scope-value">${valHtml}</div>
+        </div>`;
+      }).join('');
+
+      popover.innerHTML = `
+        <div class="var-popover-header">
+          <span class="var-popover-name">{{${escapeHtml(info.name)}}}</span>
+          <span class="var-popover-status ${statusClass}">${escapeHtml(statusText)}</span>
+        </div>
+        ${effectiveBlock}
+        <div class="var-popover-scopes">${scopeRowsHtml}</div>
+        <div class="var-popover-footer">Precedence: Request / Local &gt; Environment &gt; Collection</div>
+      `;
+
+      popover.classList.remove('hidden');
+
+      // Position within viewport bounds
+      const popRect = popover.getBoundingClientRect();
+      const margin = 8;
+      let left = Math.max(margin, Math.min(anchorLeft, window.innerWidth - popRect.width - margin));
+      let top = anchorBottom + 6;
+      if (top + popRect.height > window.innerHeight - margin) {
+        top = Math.max(margin, anchorTop - popRect.height - 6);
+      }
+      popover.style.left = `${Math.round(left)}px`;
+      popover.style.top = `${Math.round(top)}px`;
+    };
+
+    const scheduleHide = () => {
+      if (hideTimer) clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        if (!pointerInsidePopover) {
+          popover.classList.add('hidden');
+          currentHoverKey = '';
+        }
+      }, 160);
+    };
+
+    const cancelHide = () => {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    };
+
+    popover.addEventListener('mouseenter', () => {
+      pointerInsidePopover = true;
+      cancelHide();
+    });
+
+    popover.addEventListener('mouseleave', () => {
+      pointerInsidePopover = false;
+      scheduleHide();
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (document.body.classList.contains('is-resizing-col') || document.body.classList.contains('is-resizing-row')) {
+        popover.classList.add('hidden');
+        currentHoverKey = '';
+        return;
+      }
+      if (pointerInsidePopover) return;
+
+      const target = e.target;
+      if (!isEligibleField(target)) {
+        if (!popover.classList.contains('hidden')) scheduleHide();
+        return;
+      }
+
+      const hit = target.tagName === 'TEXTAREA'
+        ? hitTestTextarea(target, e.clientX, e.clientY)
+        : hitTestInput(target, e.clientX, e.clientY);
+
+      if (!hit) {
+        if (!popover.classList.contains('hidden')) scheduleHide();
+        return;
+      }
+
+      cancelHide();
+      const hoverKey = `${hit.varName}|${activeEnvironmentName}|${currentRequest.collectionName}|${Math.round(hit.anchorLeft)}|${Math.round(hit.anchorTop)}`;
+      if (hoverKey !== currentHoverKey || popover.classList.contains('hidden')) {
+        currentHoverKey = hoverKey;
+        const info = inspectTemplateVariable(hit.varName);
+        renderPopover(info, hit.anchorLeft, hit.anchorTop, hit.anchorBottom);
+      }
+    });
+
+    document.addEventListener('keydown', () => {
+      popover.classList.add('hidden');
+      currentHoverKey = '';
+    });
+
+    window.addEventListener('scroll', () => {
+      popover.classList.add('hidden');
+      currentHoverKey = '';
+    }, true);
   }
 
   // Run initial setup
